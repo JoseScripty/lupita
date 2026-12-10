@@ -18,6 +18,9 @@ env/
 correcciones.json
 correcciones.tmp
 
+# Claves del WiFi y del equipo para el ESP8266
+secretos.h
+
 # Editor / sistema
 .vscode/
 .idea/
