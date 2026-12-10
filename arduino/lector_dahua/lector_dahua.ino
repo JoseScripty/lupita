@@ -40,6 +40,12 @@
     enviar más de una vez, así que el endpoint debe ignorar las que ya tenga.
   Cualquier respuesta 2xx se toma como recibida.
 
+  LED azul de la placa (GPIO2, sin nada extra que conectar):
+    - Encendido fijo: funcionando; el último ciclo leyó el equipo y envió todo.
+    - Parpadeando cada segundo: está arrancando o el último ciclo falló; se
+      reintenta solo. Durante un ciclo (unos segundos) puede quedarse quieto.
+    - Apagado: sin corriente.
+
   Monitor Serie a 115200 baudios. Las claves van en secretos.h, que no se sube
   al repositorio.
 */
@@ -62,6 +68,9 @@ const int MAX_PENDIENTES = 60;        // marcas que caben en la cola de envío
 const int MARCAS_POR_ENVIO = 10;
 const int REINTENTOS = 2;             // reintentos de envío dentro del mismo ciclo
 const uint32_t ESPERA_REINTENTO = 60 * 1000;  // milisegundos entre reintentos
+
+// LED azul de NodeMCU y Wemos D1 mini; se enciende con LOW.
+const int LED = 2;
 
 const uint32_t PERIODO = 30 * 60;     // segundos entre ciclos
 const uint32_t TRASLAPE = 10 * 60;    // cada lectura repite los últimos 10 minutos
@@ -95,6 +104,7 @@ int cantidadPendientes = 0;
 time_t ultimaConsulta = 0;  // hasta dónde se leyó el equipo (0 = todavía no)
 int32_t ultimoRecNo = -1;   // RecNo más alto puesto en la cola
 long ultimoTurno = -1;      // bloque de 30 minutos del último ciclo
+bool cicloConError = true;  // el LED parpadea hasta que un ciclo salga bien
 
 enum Red { SIN_RED, RED_EQUIPO, RED_OFICINA };
 Red redActual = SIN_RED;
@@ -400,9 +410,11 @@ Lectura leerRespuesta(HTTPClient& http) {
   return lectura;
 }
 
-// Lee del equipo las marcas nuevas y las pone en la cola. Devuelve true si
-// quedaron marcas por leer (la cola se llenó o se llegó al límite por consulta).
-bool leerEquipo() {
+// Lee del equipo las marcas nuevas y las pone en la cola. Devuelve true si la
+// lectura salió bien; faltaLeer queda en true si quedaron marcas por leer (la
+// cola se llenó o se llegó al límite por consulta).
+bool leerEquipo(bool& faltaLeer) {
+  faltaLeer = false;
   if (!conectarA(RED_EQUIPO) || !sincronizarHora()) return false;
 
   time_t hasta = time(nullptr);
@@ -433,15 +445,14 @@ bool leerEquipo() {
   Serial.printf("Marcas nuevas: %d (en cola: %d)\n", lectura.nuevas, cantidadPendientes);
   if (lectura.colaLlena) {
     Serial.println("La cola se llenó; el resto se leerá después de enviar.");
-    return true;
-  }
-  if (lectura.recibidas >= MAX_REGISTROS) {
+    faltaLeer = true;
+  } else if (lectura.recibidas >= MAX_REGISTROS) {
     Serial.println("Hay más marcas que el límite por consulta; el resto se leerá enseguida.");
-    return true;
+    faltaLeer = true;
+  } else {
+    ultimaConsulta = hasta;
   }
-
-  ultimaConsulta = hasta;
-  return false;
+  return true;
 }
 
 // --- Envío al endpoint ---------------------------------------------------------
@@ -530,15 +541,35 @@ bool enviarCola() {
   return true;
 }
 
+// --- LED -----------------------------------------------------------------------
+
+// Fijo si el último ciclo salió bien; si no, cambia en cada llamada (una por segundo).
+void actualizarLed() {
+  static bool encendido = false;
+  encendido = cicloConError ? !encendido : true;
+  digitalWrite(LED, encendido ? LOW : HIGH);
+}
+
+// Como delay(), pero mantiene el parpadeo del LED.
+void esperar(uint32_t ms) {
+  while (ms > 0) {
+    uint32_t paso = ms < 1000 ? ms : 1000;
+    actualizarLed();
+    delay(paso);
+    ms -= paso;
+  }
+}
+
 // --- Ciclo ---------------------------------------------------------------------
 
 // Envía la cola; si falla, lo intenta REINTENTOS veces más, con 1 minuto de separación.
 bool enviarConReintentos() {
   for (int intento = 0;; intento++) {
     if (enviarCola()) return true;
+    cicloConError = true;  // el LED parpadea mientras espera el reintento
     if (intento == REINTENTOS || !hayEndpoint()) break;
     Serial.printf("Reintento %d de %d en 1 minuto.\n", intento + 1, REINTENTOS);
-    delay(ESPERA_REINTENTO);
+    esperar(ESPERA_REINTENTO);
   }
   Serial.println("Se volverá a intentar en el ciclo siguiente.");
   return false;
@@ -546,17 +577,25 @@ bool enviarConReintentos() {
 
 void ciclo() {
   // Si quedaron marcas por leer, se envía y se vuelve a leer lo que faltó (hasta 3 vueltas).
+  bool leido = false;
+  bool enviado = false;
   for (int vuelta = 0; vuelta < 3; vuelta++) {
-    bool faltaLeer = leerEquipo();
-    bool enviado = enviarConReintentos();
+    bool faltaLeer;
+    leido = leerEquipo(faltaLeer);
+    enviado = enviarConReintentos();
     if (!faltaLeer || !enviado) break;
   }
+  cicloConError = !(leido && enviado);
+  actualizarLed();
 }
 
 void setup() {
   Serial.begin(115200);
   delay(200);
   Serial.println("\n\nLector Dahua - Lupita");
+
+  pinMode(LED, OUTPUT);
+  actualizarLed();  // parpadea hasta que el primer ciclo salga bien
 
   setenv("TZ", "CST6", 1);  // Costa Rica: UTC-6, sin horario de verano
   tzset();
@@ -568,7 +607,7 @@ void setup() {
   // Sin la hora del equipo no se puede programar nada: se insiste hasta tenerla.
   while (!(conectarA(RED_EQUIPO) && sincronizarHora())) {
     Serial.println("No se pudo tomar la hora del equipo; se reintentará en 10 segundos.");
-    delay(10000);
+    esperar(10000);
   }
   Serial.printf("Hora del equipo: %s\n\n", formatoFecha(time(nullptr)).c_str());
 
@@ -592,5 +631,5 @@ void loop() {
     }
   }
 
-  delay(1000);
+  esperar(1000);
 }
